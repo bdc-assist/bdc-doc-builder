@@ -2,6 +2,8 @@
 /.*
 !/.gitignore
 !/.env.example
+!/.dockerignore
+!/.github
 
 AGENTS.md
 CLAUDE.md
