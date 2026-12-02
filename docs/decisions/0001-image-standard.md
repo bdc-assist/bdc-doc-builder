@@ -12,3 +12,4 @@ Dec 1, 2026. Step 4 (jobs) of `bdc-assist/ci` `STANDARD.md`. Packaging and CI, p
 | Ruff findings ignored per file, not fixed. | They predate CI (ruff 0.17 defaults); fixing them changes code. |
 | `.gitignore` whitelists `.dockerignore` and `.github`. | Its `/.*` rule would otherwise keep both out of git. |
 | Package name stays `r-doc-builder`. | Renaming is a step 6 question in the spec. |
+| `.trivyignore.yaml` ignores secret findings under yt-dlp's `extractor/` folder (`aws-access-key-id`, `jwt-token`), expiring 2027-06-01. | yt-dlp embeds public API client keys for the sites it reads (1 CRITICAL, 42 MEDIUM findings, none outside that folder). yt-dlp stays: it provides video titles and dates. Team decision on #11; needs ci v1.1.0 (bdc-assist/ci#7), which passes the YAML ignore file to Trivy. |

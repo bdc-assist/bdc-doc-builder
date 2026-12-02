@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   test:
-    uses: bdc-assist/ci/.github/workflows/test-python.yml@v1.0.0
+    uses: bdc-assist/ci/.github/workflows/test-python.yml@712ff21aaadde3474dbb0b8401b993c99d65f468
     with:
       # the offline self-checks; test_fixture_cli.py and test_e2e.py need a bdc-doc-mcp checkout
       test-command: >-
@@ -15,7 +15,7 @@ jobs:
         uv run python tests/test_contextualize.py && uv run python tests/test_markdown.py
   image:
     needs: test
-    uses: bdc-assist/ci/.github/workflows/build-image.yml@v1.0.0
+    uses: bdc-assist/ci/.github/workflows/build-image.yml@712ff21aaadde3474dbb0b8401b993c99d65f468
     permissions:
       contents: read
       packages: write

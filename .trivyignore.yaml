@@ -1,0 +1,13 @@
+# Trivy exceptions for the image scan (bdc-assist/ci STANDARD.md: each with a reason and an expiry).
+# build-image.yml passes this file to Trivy. An expired entry fails the scan again until re-reviewed.
+secrets:
+  - id: aws-access-key-id
+    paths: ["**/yt_dlp/extractor/**"]
+    statement: >-
+      yt-dlp's site extractors embed public API client keys for the sites they read: upstream code,
+      not our credentials. yt-dlp stays for video titles and dates. Team decision, bdc-doc-builder#11.
+    expired_at: 2027-06-01
+  - id: jwt-token
+    paths: ["**/yt_dlp/extractor/**"]
+    statement: Same as above (public tokens embedded in yt-dlp's extractors).
+    expired_at: 2027-06-01
