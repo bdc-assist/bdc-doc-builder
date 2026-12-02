@@ -106,7 +106,10 @@ def _embed_batched(emb, texts, desc="embedding"):
     vectors, batch, batch_chars = [], [], 0
     with tqdm(total=len(texts), desc=desc, disable=desc is None) as pbar:
         for text in texts:
-            text = text[:budget]  # a single oversized chunk still has to fit one request
+            if len(text) > budget:  # a single oversized chunk (a huge ```form block is never split) still has to fit one request
+                sources.warn(f"a {len(text)}-character chunk is embedded by its first {budget} characters only "
+                             f"(EMBEDDING_BATCH_TOKENS): {' '.join(text[:80].split())}...")
+                text = text[:budget]
             if batch and batch_chars + len(text) > budget:
                 vectors.extend(_embed_with_retry(emb, batch))
                 pbar.update(len(batch))
@@ -200,8 +203,17 @@ def _with_removals(meta, old):
 def _prune(loaded, dry_run):
     """--prune: delete the stored documents of the pushed .pkl files' doc_types that no pushed file
     produces any more (removed from their source). Only .pkl doc_types: a pipeline .pkl holds its whole
-    doc_type, an ad-hoc file does not. Untyped chunks can't be asked for by doc_type, so stay."""
-    types = sorted({m["doc_type"] for f, _, metas, _ in loaded if f.suffix == ".pkl" for m in metas if m.get("doc_type")})
+    doc_type, an ad-hoc file does not. Untyped chunks can't be asked for by doc_type, so stay. Nor does a
+    .pkl with a .partial file next to it (pipeline.build: its build lost items that failed to load)."""
+    pkls = [(f, metas) for f, _, metas, _ in loaded if f.suffix == ".pkl"]
+    types = sorted({m["doc_type"] for _, metas in pkls for m in metas if m.get("doc_type")})
+    partial = sorted({m["doc_type"] for f, metas in pkls if f.with_suffix(".partial").exists()
+                      for m in metas if m.get("doc_type")})
+    if partial:
+        sources.warn(f"not pruning {', '.join(partial)}: their last build lost items that failed to load (listed "
+                     f"in the .partial file next to the .pkl), and pruning would delete those items' last good "
+                     f"copies; they are pruned once a build loads everything")
+        types = [t for t in types if t not in partial]
     if not types:
         return
     kept = {(m.get("source"), m.get("page_url")) for _, _, metas, _ in loaded for m in metas}
@@ -297,6 +309,8 @@ def main(argv=None):
         parser.error("nothing to do: give paths to push, or --build to preprocess the sources first")
     if args.dry_run and args.reset:
         parser.error("--dry-run can't be combined with --reset")
+    if args.reset and "all" not in args.sources:  # the reset drops every doc_type, the push brings back only these
+        parser.error("--reset can't be combined with --sources: it would empty every doc_type not built")
 
     built, skipped = pipeline.build(args) if args.build else ([], [])  # before --reset: a failed build must not empty the DB
     if args.reset and skipped:

@@ -22,13 +22,15 @@ def _invoke_llm(prompt, attempts=RETRIES):
     uncontextualized chunks beats a dead 20-minute pipeline."""
     for attempt in range(attempts):
         try:
-            return get_llm().invoke(prompt).content.strip()
+            reply = get_llm().invoke(prompt).content.strip()
         except Exception as e:
-            # a 400 is the request itself (e.g. gpt-6-luna with reasoning on rejects temperature 0):
-            # every chunk would fail the same way, so stop instead of retrying and silently embedding
-            # raw text. A content-filter 400 is about this chunk only: raw text, no retries.
-            if getattr(e, "status_code", None) == 400:
-                if "content_filter" not in str(e):
+            # a 4xx is the request or the setup (a 400 like gpt-6-luna with reasoning on rejecting
+            # temperature 0, a 401/403 key, a 404 model or deployment): every chunk would fail the same
+            # way, so stop instead of retrying and silently embedding raw text. 408 and 429 are transient.
+            # A content-filter 400 is about this chunk only: raw text, no retries.
+            status = getattr(e, "status_code", None)
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                if status != 400 or "content_filter" not in str(e):
                     raise
                 print("  LLM call blocked by the content filter; using raw text")
                 return None
@@ -36,6 +38,10 @@ def _invoke_llm(prompt, attempts=RETRIES):
                 print(f"  LLM call failed after {attempts} tries ({type(e).__name__}); using raw text")
                 return None
             time.sleep(2 ** attempt)
+            continue
+        if not reply:  # e.g. a reasoning model that spent its tokens thinking: a failure, so never reused as a context
+            print("  LLM returned an empty reply; using raw text")
+        return reply or None
 
 
 def contextualize_chunk(chunk_content, whole_document):
