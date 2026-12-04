@@ -14,3 +14,13 @@ dependencies = [
     "tqdm>=4.70.0",
     "yt-dlp>=2025.1.1",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Findings that predate CI (ruff 0.17 defaults). Code left as-is; drop entries as the files are fixed.
+"r_doc_builder/contextualize.py" = ["I001"]
+"r_doc_builder/ingest.py" = ["I001"]
+"r_doc_builder/pipeline.py" = ["BLE001", "TRY004"]
+"r_doc_builder/sources.py" = ["BLE001", "FURB167", "I001", "PLW1510", "TRY004"]
+"tests/test_e2e.py" = ["I001", "PLW1510", "SIM905"]
+"tests/test_fixture_cli.py" = ["FURB167", "I001", "PLW1510"]
+"tests/test_pipeline.py" = ["I001", "PLW1510"]

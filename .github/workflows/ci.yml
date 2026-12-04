@@ -1,0 +1,25 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: bdc-assist/ci/.github/workflows/test-python.yml@v1.1.0
+    with:
+      # the offline self-checks; test_fixture_cli.py and test_e2e.py need a bdc-doc-mcp checkout
+      test-command: >-
+        uv run python tests/test_ingest.py && uv run python tests/test_pipeline.py &&
+        uv run python tests/test_contextualize.py && uv run python tests/test_markdown.py
+  image:
+    needs: test
+    uses: bdc-assist/ci/.github/workflows/build-image.yml@v1.1.0
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      image: ${{ github.event.repository.name }}
+      push: ${{ github.event_name == 'push' }}

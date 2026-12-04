@@ -143,6 +143,21 @@ renamed pages) without a full `--reset`; `--dry-run` shows what it would delete.
 `--no-contextualize` skips the per-chunk LLM call (much faster, weaker retrieval). Every flag
 and environment variable is in [docs/cli.md](docs/cli.md).
 
+## Container image
+
+CI builds `ghcr.io/bdc-assist/bdc-doc-builder:sha-<commit>` on every push to `main` (`.github/workflows/ci.yml`).
+It is a run-to-completion job: the default command prints `ingest --help`, and the deployment sets the real
+one. It runs as UID `10001` with a read-only root; `HOME`, `REPOS_DIR` and `PREPROC_DATA_DIR` point under
+`/tmp`, so mount a scratch volume there. Pick the config with `CONFIG_DIR` (in the image) and reach the server
+with `DOC_MCP_URL` + `INGEST_TOKEN`:
+
+```bash
+docker run --rm --read-only --tmpfs /tmp --env-file .env -e CONFIG_DIR=examples/bdc \
+  -e DOC_MCP_URL=http://doc-mcp:8001 <image> python -m r_doc_builder.ingest --build
+```
+
+The image has no `git`, so `git` rows in `sources.yaml` don't work in it yet; see the batch job contract issue.
+
 ## Tests
 
 ```bash
