@@ -265,10 +265,13 @@ def test_batching_respects_token_budget():
 
 
 def test_oversized_single_text_is_truncated():
-    emb = FakeEmb()
-    _embed_batched(emb, ["x" * 500_000])
-    assert len(emb.requests) == 1
+    emb, err = FakeEmb(), io.StringIO()
+    with redirect_stderr(err):
+        _embed_batched(emb, ["x" * 500_000, "small"])
+    assert len(emb.requests) == 2
     assert len(emb.requests[0][0]) == 6000 * 4, "a lone huge chunk must still fit one request"
+    assert err.getvalue().count("warning: a 500000-character chunk is embedded by its first 24000") == 1, \
+        "and says so (a ```form block is one chunk whatever its size)"
 
 
 def test_embed_batched_retries_transient_failure():
@@ -446,7 +449,7 @@ def test_ingest_paths_keeps_record_doc_type_unless_overridden():
             with redirect_stderr(io.StringIO()):
                 ingest.ingest_paths([d])
             by_source = {m["source"]: m.get("doc_type") for m in pushed}
-            assert by_source == {"faq.pkl": "faq", "untyped.pkl": None, str(Path(d) / "adhoc.md"): None}, \
+            assert by_source == {"faq.pkl": "faq", "untyped.pkl": None, (Path(d) / "adhoc.md").as_posix(): None}, \
                 "records keep the doc_type they carry; nothing is invented from file names"
             adhoc = next(m for m in pushed if m["source"].endswith("adhoc.md"))
             assert adhoc["hierarchy"] == "T", "ad-hoc files go through sources.load_file"
@@ -533,6 +536,30 @@ def test_prune_deletes_documents_gone_from_their_source_and_nothing_else():
     assert "faq" in [r["content"] for r in server.rows.values()], "an ad-hoc file never prunes its doc_type"
 
 
+def test_prune_leaves_a_doc_type_whose_build_lost_items_alone():
+    """pipeline.build writes <doc_type>.partial next to a .pkl built without an item that failed to load (a
+    flaky video, article or file): pruning that doc_type would delete the item's last good copy. Pushed,
+    but not pruned, and the run says which doc_types weren't pruned and why; the others are."""
+    server, emb = FakeServer(), CountingEmb()
+    _push(server, emb, [_row("a", "a.md", doc_type="docs"), _row("lost", "lost.md", doc_type="docs")])
+    _push(server, emb, [_row("faq", "faq.md", doc_type="faq"), _row("gone", "gone.md", doc_type="faq")], name="faq.pkl")
+    with tempfile.TemporaryDirectory() as d:
+        for name, rows in (("docs.pkl", [_row("a", "a.md", doc_type="docs")]),
+                           ("faq.pkl", [_row("faq", "faq.md", doc_type="faq")])):
+            with open(Path(d) / name, "wb") as f:
+                pickle.dump(rows, f)
+        (Path(d) / "docs.partial").write_text("videos.yaml[2]: FileNotFoundError: lost\n", encoding="utf-8")
+        originals, err = (ingest._api_post, ingest.get_emb), io.StringIO()
+        ingest._api_post, ingest.get_emb = server.post, (lambda: emb)
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                ingest.ingest_paths([Path(d)], prune=True)
+        finally:
+            ingest._api_post, ingest.get_emb = originals
+    assert sorted(r["content"] for r in server.rows.values()) == ["a", "faq", "lost"]
+    assert "not pruning docs: their last build lost items" in err.getvalue(), err.getvalue()
+
+
 def test_killed_push_resumes_without_reembedding_what_was_stored():
     server, rows = FakeServer(), [_row(f"chunk {n}") for n in range(5)]
     original_batch, ingest.PUSH_BATCH = ingest.PUSH_BATCH, 2
@@ -559,12 +586,23 @@ def test_main_build_runs_pipeline_then_reset_then_push():
     ingest.reset_remote = lambda: calls.append(("reset",))
     ingest.ingest_paths = lambda paths, doc_type=None, use_summary=False, dry_run=False, prune=False: calls.append(("push", [str(p) for p in paths])) or 0
     try:
-        ingest.main(["--build", "--sources", "docs", "--no-contextualize", "--reset", "extra.md"])
+        ingest.main(["--build", "--no-contextualize", "--reset", "extra.md"])
+        # --reset drops every doc_type, and a --sources build would bring back only those
+        for sources in (["docs"], ["docs", "faq"]):
+            try:
+                with redirect_stderr(io.StringIO()):
+                    ingest.main(["--build", "--sources", *sources, "--reset"])
+                raise AssertionError("--reset with --sources must be refused")
+            except SystemExit as e:
+                assert e.code == 2
+        ingest.main(["--build", "--sources", "all", "--no-contextualize", "--reset"])
     finally:
         pipeline.build, ingest.reset_remote, ingest.ingest_paths = originals
 
-    assert calls == [("build", ["docs"], True), ("reset",), ("push", [str(Path("data/docs.pkl")), "extra.md"])], \
+    assert calls[:3] == [("build", ["all"], True), ("reset",), ("push", [str(Path("data/docs.pkl")), "extra.md"])], \
         "pipeline args pass through; build before reset (a failed build must not empty the DB); push built + given"
+    assert calls[3:] == [("build", ["all"], True), ("reset",), ("push", [str(Path("data/docs.pkl"))])], \
+        "nothing built or reset by a refused --sources --reset"
 
 
 def test_main_pushes_what_built_and_names_what_to_rebuild():
@@ -685,6 +723,7 @@ if __name__ == "__main__":
     test_changed_embedded_text_or_model_reembeds()
     test_chunks_a_document_dropped_are_deleted_and_nothing_else()
     test_prune_deletes_documents_gone_from_their_source_and_nothing_else()
+    test_prune_leaves_a_doc_type_whose_build_lost_items_alone()
     test_killed_push_resumes_without_reembedding_what_was_stored()
     test_dry_run_reports_and_writes_nothing()
     test_main_dry_run_passes_through_and_refuses_reset()
