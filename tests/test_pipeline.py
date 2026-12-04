@@ -160,8 +160,14 @@ def test_chunk_markdown_splits_long_sections():
 
 def test_chunk_markdown_strips_mdx():
     md = "import X from 'y'\n\n<Hero title=\"x\">\n## A\n<Card>inner</Card> text\n"
-    _, chunks = sources.chunk_markdown(md)
+    _, chunks = sources.chunk_markdown(md, mdx=True)
     assert chunks == [{"content": "inner text", "hierarchy": "A"}]
+    with tempfile.TemporaryDirectory() as d:
+        _write(Path(d) / "a.mdx", md)
+        _write(Path(d) / "a.md", md)
+        assert sources.load_file(Path(d) / "a.mdx", Path(d))["chunks"] == chunks, "an .mdx file is MDX"
+        assert "<Card>inner</Card> text" in sources.load_file(Path(d) / "a.md", Path(d))["chunks"][-1]["content"], \
+            "a .md file is not: its <Placeholder> is text"
 
 
 def test_load_file_markdown_frontmatter_title_and_date():
@@ -180,13 +186,33 @@ def test_load_file_markdown_frontmatter_title_and_date():
         assert sources.load_file(Path(d) / "b.md", Path(d))["metadata"]["page_url"] == "b.md", "only http(s) urls"
 
 
+def test_frontmatter_with_a_bom_bad_yaml_or_a_leading_rule():
+    """A BOM used to hide the frontmatter (title and url lost); invalid YAML was dropped without a word;
+    a page opening with a --- rule lost everything up to the next ---."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "bom.md").write_bytes(b"\xef\xbb\xbf---\ntitle: Real Title\nurl: https://x.example/p\n---\n# H\nbody\n")
+        assert sources.load_file(d / "bom.md", d)["metadata"] == \
+            {"source": "bom.md", "page_url": "https://x.example/p", "title": "Real Title"}
+        _write(d / "colon.md", "---\ntitle: BDC: the guide\n---\n# H\nbody\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            doc = sources.load_file(d / "colon.md", d)
+        assert "colon.md: frontmatter is not valid YAML" in err.getvalue(), err.getvalue()
+        assert doc["metadata"] == {"source": "colon.md", "page_url": "colon.md"} and "BDC: the guide" in doc["text"]
+        _write(d / "hr.md", "---\n# Title\nimportant intro\n\n---\nbody text\n")
+        doc = sources.load_file(d / "hr.md", d)
+        assert "important intro" in doc["chunks"][0]["content"] and doc["chunks"][0]["hierarchy"] == "Title", doc
+
+
 def test_load_file_txt_and_empty():
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "a.txt").write_text("plain words", encoding="utf-8")
         (Path(d) / "empty.md").write_text("", encoding="utf-8")
         doc = sources.load_file(Path(d) / "a.txt")
         assert doc["chunks"] == [{"content": "plain words"}]
-        assert doc["metadata"]["source"].endswith("a.txt"), "single file: source is the given path"
+        assert doc["metadata"]["source"] == (Path(d) / "a.txt").as_posix(), \
+            "single file: source is the given path, with / on Windows too (as a Linux build gives it)"
         assert sources.load_file(Path(d) / "empty.md") is None
 
 
@@ -227,8 +253,8 @@ def test_read_html_main_text_and_title():
 
 
 class FakeResp:
-    def __init__(self, text="", content=b"", status=200):
-        self.text, self.content, self.ok = text, content, status < 400
+    def __init__(self, text="", content=b"", status=200, headers=None):
+        self.text, self.content, self.ok, self.headers = text, content, status < 400, headers or {}
 
     def raise_for_status(self):
         if not self.ok:
@@ -248,6 +274,14 @@ def test_load_url_html_and_markdown_by_extension():
         assert doc["chunks"] == [{"content": "md body", "hierarchy": "Doc"}]
     finally:
         sources.requests.get = original
+    # a PDF download link without .pdf: read as a PDF by its Content-Type, not chunked as raw bytes
+    original = (sources.requests.get, sources.read_pdf)
+    sources.requests.get = lambda url, **kw: FakeResp("%PDF-1.7 \x00\xff", headers={"Content-Type": "application/pdf; qs=1"})
+    sources.read_pdf = lambda src: ("pdf text", [{"content": "pdf text", "page": 1}])
+    try:
+        assert sources.load_url("https://ex.org/download?id=7")[0]["chunks"] == [{"content": "pdf text", "page": 1}]
+    finally:
+        sources.requests.get, sources.read_pdf = original
 
 
 def test_load_git_clones_once_pulls_on_request_and_links_to_github():
@@ -275,6 +309,12 @@ def test_load_git_clones_once_pulls_on_request_and_links_to_github():
                 "#path/to/file loads that one file"
             sources.load_git("https://github.com/org/repo#docs", pull=True)
             assert calls[-1][:3] == ["git", "-C", str(Path(d) / "github.com_org_repo")] and "pull" in calls[-1]
+            for name in ("what's new #1 (café).md", "a_b-c.d~(1)+x,y;z=@!$&'.md"):
+                (Path(d) / "github.com_org_repo" / "docs" / name).write_text("# T\nt", encoding="utf-8")
+            urls = {doc["metadata"]["source"]: doc["metadata"]["page_url"] for doc in sources.load_git("https://github.com/org/repo#docs")}
+            assert urls["what's new #1 (café).md"] == "https://github.com/org/repo/blob/HEAD/docs/what's%20new%20%231%20(caf%C3%A9).md"
+            assert urls["a_b-c.d~(1)+x,y;z=@!$&'.md"] == "https://github.com/org/repo/blob/HEAD/docs/a_b-c.d~(1)+x,y;z=@!$&'.md", \
+                "a path that was a valid URL already keeps its page_url, so its chunk ids don't change"
             try:
                 sources.load_git("https://github.com/org/repo#nope")
                 assert False, "missing subdir should raise ValueError"
@@ -677,6 +717,28 @@ def test_fenced_keeps_only_blocks_with_that_info_string():
     assert page["metadata"]["source"] == "help.md", "the page's own document is untouched"
 
 
+def test_fenced_reads_indented_and_crlf_blocks_but_not_examples_or_unclosed_ones():
+    """An indented block (under a list item) used to keep its indent past the first line, so its YAML broke,
+    or at 4+ spaces wasn't found at all; CRLF text (a url row) matched nothing; a ```form example inside a
+    ```` block was ingested as a form; an unclosed block swallowed the page up to the next block's end."""
+    def forms(text):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            docs = sources.fenced([{"text": text, "chunks": [], "metadata": {"source": "p.md", "page_url": "u"}}], "form")
+        return [c["content"] for doc in docs for c in doc["chunks"]], err.getvalue()
+
+    body = "url: https://x/f\nfields:\n  - name: a"
+    for indent in ("   ", "    "):
+        block = "\n".join(indent + line for line in f"```form\n{body}\n```".split("\n"))
+        assert forms(f"1. Fill in:\n\n{block}\n") == ([body], ""), indent
+    assert yaml.safe_load(body)["fields"] == [{"name": "a"}]
+    assert forms(f"## F\n```form\n{body}\n```\n".replace("\n", "\r\n")) == ([body], "")
+    assert forms(f"How to write one:\n\n````markdown\n```form\n{body}\n```\n````\n") == ([], "")
+    for unclosed in (f"```form\n{body}\n\ntext\n\n```python\nprint(1)\n```\n", f"text\n```form\n{body}\n"):
+        found, err = forms(unclosed)
+        assert found == [] and "p.md: a ```form block is never closed" in err, (found, err)
+
+
 def test_build_skips_the_doc_type_of_a_source_with_no_documents():
     """A row that loads nothing (wrong git subdir, JS-only page, scanned PDF) fails like a row that
     raises; it used to pass with only a progress line while the build carried on without it."""
@@ -691,6 +753,104 @@ def test_build_skips_the_doc_type_of_a_source_with_no_documents():
             paths, skipped = pipeline.build(_args(yaml=str(d / "sources.yaml"), data_dir=str(d / "out"), no_contextualize=True))
         assert [p.name for p in paths] == ["faq.pkl"] and skipped == ["docs"], "docs' good row is not built alone"
         assert "empty -> 0 documents" in err.getvalue(), err.getvalue()
+
+
+def test_build_with_a_lost_item_marks_its_doc_type_partial():
+    """One transcript that fails (a Drive quota page, a missing file) was only a warning: the doc_type built
+    without it, and --prune then deleted its last good copy from the DB. It still builds (and pushes), but
+    video.partial next to video.pkl names what was lost, so ingest --prune leaves video alone, until a
+    build loads everything."""
+    srt = "1\n00:00:01,000 --> 00:00:02,000\nhello there\n"
+    original = sources._ytdl
+    sources._ytdl = lambda url, **opts: {"title": "t"}
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            _write(d / "a.srt", srt)
+            _write(d / "videos.yaml", "- {video_url: 'https://youtu.be/AAAAAAAAAAA', transcript: a.srt}\n"
+                                      "- {video_url: 'https://youtu.be/BBBBBBBBBBB', transcript: b.srt}\n")
+            _write(d / "sources.yaml", "- {source_type: transcripts, doc_type: video, link: videos.yaml}\n")
+            args, marker, err = _args(yaml=str(d / "sources.yaml"), data_dir=str(d / "out"), no_contextualize=True), \
+                d / "out" / "video.partial", io.StringIO()
+            with redirect_stderr(err):
+                paths, skipped = pipeline.build(args)
+            assert [p.name for p in paths] == ["video.pkl"] and skipped == [], (paths, skipped)
+            assert "built video without the items warned above" in err.getvalue(), err.getvalue()
+            assert "videos.yaml[2]: FileNotFoundError" in marker.read_text(encoding="utf-8")
+            _write(d / "b.srt", srt)
+            with redirect_stderr(io.StringIO()):
+                pipeline.build(args)
+            assert not marker.exists(), "a build that loads everything clears it"
+    finally:
+        sources._ytdl = original
+
+
+def test_a_video_without_captions_is_skipped_not_lost():
+    """A channel video with no caption track has nothing to index, and never will: warned and skipped,
+    but not a lost item, or a channel with one such video could never be pruned. A video that fails to
+    load (yt-dlp or the network) is still lost: video.partial, so --prune leaves video alone."""
+    down = set()
+
+    def fake_ytdl(url, **opts):
+        if opts.get("extract_flat"):
+            return {"entries": [{"id": v, "url": f"https://www.youtube.com/watch?v={v}"} for v in ("ok", "mute", "flaky")]}
+        vid = url.rsplit("=", 1)[1]
+        if vid in down:
+            raise ConnectionError("Unable to download webpage")
+        captions = {"en": [{"ext": "json3", "url": "u.json3"}]} if vid != "mute" else {}
+        return {"id": vid, "subtitles": {}, "automatic_captions": captions}
+
+    original = (sources._ytdl, sources.requests.get)
+    sources._ytdl = fake_ytdl
+    sources.requests.get = lambda url, **kw: FakeResp('{"events":[{"tStartMs":0,"segs":[{"utf8":"words"}]}]}')
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            _write(d / "sources.yaml", "- {source_type: youtube, doc_type: video, link: 'https://www.youtube.com/@chan'}\n")
+            args, marker = _args(yaml=str(d / "sources.yaml"), data_dir=str(d / "out"), no_contextualize=True), \
+                d / "out" / "video.partial"
+            err = io.StringIO()
+            with redirect_stderr(err):
+                pipeline.build(args)
+            assert "watch?v=mute: no captions available" in err.getvalue(), err.getvalue()
+            assert not marker.exists() and "without the items" not in err.getvalue(), "no captions: --prune still runs"
+            down.add("flaky")
+            with redirect_stderr(io.StringIO()):
+                pipeline.build(args)
+            lost = marker.read_text(encoding="utf-8")
+            assert "watch?v=flaky: ConnectionError" in lost and "mute" not in lost, lost
+    finally:
+        sources._ytdl, sources.requests.get = original
+
+
+def test_build_writes_each_doc_type_as_soon_as_it_is_contextualized():
+    """A fatal LLM error or Ctrl-C used to throw the whole run's contexts away: the .pkl files were written
+    at the end only, and the next build reuses only what they hold. Each doc_type's is written once done,
+    whole (a temp file, then renamed)."""
+    def llm(chunk, whole):
+        if chunk == "bee":
+            raise KeyboardInterrupt
+        return f"ctx {chunk}"
+
+    original = pipeline.contextualize_chunk
+    pipeline.contextualize_chunk = llm
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            _write(d / "a.md", "# A\nay")
+            _write(d / "b.md", "# B\nbee")
+            _write(d / "sources.yaml", "- {source_type: path, doc_type: docs, link: a.md}\n"
+                                       "- {source_type: path, doc_type: faq, link: b.md}\n")
+            try:
+                with redirect_stderr(io.StringIO()):
+                    pipeline.build(_args(yaml=str(d / "sources.yaml"), data_dir=str(d / "out")))
+                raise AssertionError("the interrupt must stop the build")
+            except KeyboardInterrupt:
+                pass
+            assert sorted(p.name for p in (d / "out").iterdir()) == ["docs.pkl"]
+            assert _contexts(d / "out" / "docs.pkl") == {"ay": "ctx ay"}, "kept for the next build to reuse"
+    finally:
+        pipeline.contextualize_chunk = original
 
 
 def test_build_exclude_splits_a_folder_between_doc_types():
@@ -839,6 +999,8 @@ def test_unreadable_previous_pkl_is_warned_and_ignored():
 
 def test_previous_contexts_skips_the_raw_text_fallback_of_a_failed_call():
     rows = [{"content": "raw", "metadata": {"source": "s", "page_url": "u", "contextualized_chunk": "raw", "context_hash": "h"}},
+            # what an empty LLM reply used to store: it was reused forever
+            {"content": "blank", "metadata": {"source": "s", "page_url": "u", "contextualized_chunk": " blank", "context_hash": "h"}},
             {"content": "real", "metadata": {"source": "s", "page_url": "u", "contextualized_chunk": "ctx real", "context_hash": "h"}}]
     with tempfile.TemporaryDirectory() as d:
         with open(Path(d) / "docs.pkl", "wb") as f:
@@ -857,6 +1019,7 @@ if __name__ == "__main__":
     test_chunk_markdown_splits_long_sections()
     test_chunk_markdown_strips_mdx()
     test_load_file_markdown_frontmatter_title_and_date()
+    test_frontmatter_with_a_bom_bad_yaml_or_a_leading_rule()
     test_load_file_txt_and_empty()
     test_load_file_frontmatter_only_markdown_uses_its_fields()
     test_load_path_walks_dir_and_uses_page_url_callback()
@@ -875,7 +1038,11 @@ if __name__ == "__main__":
     test_to_records_merges_metadata_and_contextualizes()
     test_build_groups_by_doc_type_and_filters_sources()
     test_fenced_keeps_only_blocks_with_that_info_string()
+    test_fenced_reads_indented_and_crlf_blocks_but_not_examples_or_unclosed_ones()
     test_build_skips_the_doc_type_of_a_source_with_no_documents()
+    test_build_with_a_lost_item_marks_its_doc_type_partial()
+    test_a_video_without_captions_is_skipped_not_lost()
+    test_build_writes_each_doc_type_as_soon_as_it_is_contextualized()
     test_build_exclude_splits_a_folder_between_doc_types()
     test_partial_build_that_pulls_warns_about_older_doc_types()
     test_fixture_corpus_builds_every_doc_type_offline()

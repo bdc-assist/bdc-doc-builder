@@ -31,8 +31,8 @@ required.
 | --- | --- |
 | `paths` | Files or directories. Directories are searched recursively for `.pkl .md .mdx .txt .pdf`. |
 | `--doc-type T` | `doc_type` metadata for every chunk pushed in this run. Default: whatever each record carries. |
-| `--reset` | Drop the remote collection before pushing. Runs after `--build` finishes, so a failed build leaves the DB untouched. |
-| `--prune` | After the push, delete stored documents of the doc_types in the pushed `.pkl` files that no pushed file produces any more (removed from their source): a `--reset` that re-embeds nothing. Ad-hoc files never prune, untyped chunks are never pruned, and a doc_type not pushed is not touched. With `--dry-run`, only reports what it would delete. |
+| `--reset` | Drop the remote collection before pushing. Runs after `--build` finishes, so a failed build leaves the DB untouched. Not with `--sources` (other than `all`): the doc_types not built would be left empty. |
+| `--prune` | After the push, delete stored documents of the doc_types in the pushed `.pkl` files that no pushed file produces any more (removed from their source): a `--reset` that re-embeds nothing. Ad-hoc files never prune, untyped chunks are never pruned, and a doc_type not pushed is not touched. Nor is a doc_type whose `.pkl` has a `<doc_type>.partial` file next to it (its build lost an item that failed to load, whose last good copy pruning would delete): the run says which doc_types it did not prune. With `--dry-run`, only reports what it would delete. |
 | `--summarize` | For `.pkl` records with no contextualized chunk, embed an LLM summary of the content instead of the raw content. One LLM call per record. |
 | `--dry-run` | Report what the push would embed, update and delete (and which sources would lose chunks), then stop: nothing embedded, nothing written. Not with `--reset`. With `--build` the pipeline still runs and writes its `.pkl` files; with `--summarize` the summary LLM calls are still made. |
 | `--build` | Run the preprocessing pipeline before pushing. The options below are passed through to it. |
@@ -121,7 +121,11 @@ the last build into the same `--data-dir` keeps its context sentence (any doc_ty
 counts), so only new or edited documents call the LLM — and unchanged chunks keep the same
 embedded text, so the push skips them. Changing the `contextualize_chunk` prompt or
 `COMPLETION_MODEL` re-contextualizes everything; so does building into an empty `--data-dir`. A chunk whose
-last contextualize call failed (raw text kept) is retried on the next build.
+last contextualize call failed or got an empty reply (raw text kept) is retried on the next build. Each
+doc_type's `.pkl` is written as soon as that doc_type is contextualized, so a build stopped by an error
+or Ctrl-C keeps the finished doc_types' sentences for the next one. A transient LLM error (timeout,
+408, 429, 5xx) is retried `RETRIES` times; any other 4xx (a bad key, a wrong model or deployment, a
+rejected parameter) stops the build at once.
 
 Source types and the yaml format are described in the README.
 
@@ -153,7 +157,9 @@ uv run python -m r_doc_builder.ingest data/faq.pkl
   is written: it is usually a stale `.pkl` left by a renamed or emptied doc_type. Delete it.
 - Chunks are embedded (about `EMBEDDING_BATCH_TOKENS` tokens per request) and upserted
   `PUSH_BATCH` at a time, so a run that dies loses at most one batch: rerun the same command
-  **without `--reset`** and it carries on where it stopped.
+  **without `--reset`** and it carries on where it stopped. A chunk longer than one request's budget
+  (about `EMBEDDING_BATCH_TOKENS` × 4 characters; a ```` ```form ```` block is never split) is embedded
+  by its beginning only, with a warning.
 - A failed embedding call or a dropped connection to r-doc-mcp is retried `RETRIES` times with
   exponential backoff, then the run aborts. HTTP errors from r-doc-mcp (bad token, server error)
   abort at once.
@@ -310,8 +316,14 @@ Then production:
   load (bad link for the type, missing path, no captions, 0 documents), so that whole doc_type was
   left out of this build and push; the DB keeps its previous version. The other doc_types went
   through. Fix the rows, then rebuild only those: `--build --sources <doc_type> ...` (no `--reset`,
-  which drops every doc_type). Other `warning: ...` lines (one video without a transcript, one
-  unreadable file in a folder) only drop that document.
+  which drops every doc_type). Other `warning: ...` lines (one transcript that didn't download, one
+  unreadable file in a folder) only drop that document from the build; the DB keeps its last copy.
+  `<video url>: no captions available` is no failure: YouTube has no caption track for that video, so
+  there is nothing to index; it doesn't hold back `--prune`.
+- **`warning: not pruning <doc_type>: their last build lost items`**: an item of that doc_type
+  failed to load (see the warnings of the build, or `<doc_type>.partial` next to its `.pkl`), so
+  `--prune` skipped it rather than delete the item's last good copy. The next build that loads
+  everything (fix or remove the item) prunes it again.
 - **A push died part-way** (Ctrl-C, dropped tunnel, crash): rerun the same command without
   `--reset`. Chunks already stored are skipped; only the rest is embedded.
 - **`ingest API call failed (ConnectionError); retrying`**: the connection to r-doc-mcp dropped

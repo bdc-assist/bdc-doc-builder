@@ -9,6 +9,7 @@ documents whose source (a path/git directory's file path relative to the link) m
 fence: a fenced-code info string (e.g. form); the entry keeps only those blocks, see sources.fenced.
 """
 import argparse
+import os
 import pickle
 import sys
 from collections import defaultdict
@@ -84,8 +85,10 @@ def previous_contexts(out_dir):
                     meta = row["metadata"]
                     # a sentence equal to the content is the fallback of a failed LLM call: not reused, so a
                     # transient failure is retried next build (a chunk the content filter always blocks costs
-                    # one call per build; its embedded text stays the raw content, so the push doesn't re-embed it)
-                    if meta.get("contextualized_chunk") not in (None, "", row["content"]) and meta.get("context_hash"):
+                    # one call per build; its embedded text stays the raw content, so the push doesn't re-embed it).
+                    # Stripped: an empty reply used to be stored as " " + content
+                    if (meta.get("contextualized_chunk") or "").strip() not in ("", row["content"].strip()) \
+                            and meta.get("context_hash"):
                         key = (meta.get("source"), meta.get("page_url"), row["content"], meta["context_hash"])
                         found[key] = meta["contextualized_chunk"]
         except Exception as e:
@@ -133,7 +136,11 @@ def build(args) -> tuple[list[Path], list[str]]:
     doc_type skipped (the previous .pkl and the DB keep its last good build, so it is never pushed
     half-loaded or stamped as freshly ingested) while the other doc_types build; rebuild it with
     --sources once fixed. Every row loads before any contextualizing, so a skipped doc_type costs no
-    LLM calls. Exits non-zero when nothing was built."""
+    LLM calls. A row that loads but loses an item on the way (one file, video or article that failed)
+    still builds; its .pkl gets a <doc_type>.partial file next to it, listing what was lost, and
+    ingest --prune leaves that doc_type alone until a build loads everything. Each .pkl is written as
+    soon as its doc_type is contextualized, so a run that dies later keeps that work for the next.
+    Exits non-zero when nothing was built."""
     try:
         rows = read_rows(args.yaml)
     except ValueError as e:
@@ -144,17 +151,19 @@ def build(args) -> tuple[list[Path], list[str]]:
     git_rows = [(doc_type or UNTYPED, sources.clone_dir(link)) for source_type, doc_type, link, *_ in rows
                 if source_type == "git"]
     before = {clone: sources.head(clone) for clone in {clone for _, clone in git_rows}}
-    loaded, failed = [], set()
+    loaded, failed, lost = [], set(), defaultdict(list)
     for source_type, doc_type, link, where, exclude, fence in tqdm(rows, desc="sources", unit="row"):
         key = doc_type or UNTYPED
         if wanted and key not in wanted:
             continue
+        sources.failed_items.clear()
         try:
             docs = sources.load_row(source_type, link, pull=args.pull)
         except Exception as e:
             warn(f"{where}: {type(e).__name__}: {e}")
             failed.add(key)
             continue
+        lost[key] += sources.failed_items
         docs = [d for d in docs if not any(fnmatchcase(d["metadata"]["source"], g) for g in exclude)]
         if fence:
             docs = sources.fenced(docs, fence)
@@ -168,22 +177,34 @@ def build(args) -> tuple[list[Path], list[str]]:
     if skipped:
         warn(f"skipped {', '.join(skipped)}: a source above failed, so nothing of it is built; "
              f"once fixed, rebuild with --sources {' '.join(skipped)}")
+    partial = sorted(key for key, items in lost.items() if items and key not in failed)
+    if partial:
+        warn(f"built {', '.join(partial)} without the items warned above: pushed, but --prune leaves them alone "
+             f"(it would delete those items' last good copies) until a build loads everything")
     # sentences from the last build into this dir: unchanged chunks of unchanged documents keep theirs
     previous = {} if args.no_contextualize else previous_contexts(out_dir)
     groups = defaultdict(list)
     for key, doc_type, link, docs in loaded:
-        if key in failed:
-            continue
-        for doc in tqdm(docs, desc=f"{key} <- {link[-40:]}", unit="doc", leave=False):
-            groups[key].extend(to_records(doc, doc_type, not args.no_contextualize, previous))
+        if key not in failed:
+            groups[key].append((doc_type, link, docs))
     if not groups:
         sys.exit("no records built: no row produced a selected doc_type (see the warnings above, if any)")
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
-    for key, records in groups.items():
-        path = out_dir / f"{key}.pkl"
-        with open(path, "wb") as f:
+    for key, key_rows in groups.items():
+        records = []
+        for doc_type, link, docs in key_rows:
+            for doc in tqdm(docs, desc=f"{key} <- {link[-40:]}", unit="doc", leave=False):
+                records.extend(to_records(doc, doc_type, not args.no_contextualize, previous))
+        path, marker = out_dir / f"{key}.pkl", out_dir / f"{key}.partial"
+        if key in partial:  # before the .pkl, so a run killed in between never leaves a partial .pkl unmarked
+            marker.write_text("".join(f"{item}\n" for item in lost[key]), encoding="utf-8")
+        tmp = path.with_suffix(".pkl.tmp")  # then replaced whole: a run killed mid-write keeps the last .pkl
+        with open(tmp, "wb") as f:
             pickle.dump(records, f)
+        os.replace(tmp, path)
+        if key not in partial:
+            marker.unlink(missing_ok=True)
         print(f"{key}: {len(records)} chunks -> {path}")
         paths.append(path)
     warn_mixed_versions(git_rows, before, set(groups), out_dir)
@@ -213,9 +234,11 @@ def main():
         description="Preprocess the sources listed in sources.yaml into .pkl files without pushing them "
                     "(`python -m r_doc_builder.ingest --build` does both)")
     add_args(parser)
-    paths, skipped = build(parser.parse_args())
-    # --reset would drop a skipped doc_type's chunks with nothing to replace them
-    print(f"\npush with: python -m r_doc_builder.ingest {' '.join(str(p) for p in paths)}{'' if skipped else ' [--reset]'}")
+    args = parser.parse_args()
+    paths, skipped = build(args)
+    # --reset would drop a skipped or unselected doc_type's chunks with nothing to replace them
+    reset = "" if skipped or "all" not in args.sources else " [--reset]"
+    print(f"\npush with: python -m r_doc_builder.ingest {' '.join(str(p) for p in paths)}{reset}")
 
 
 if __name__ == "__main__":

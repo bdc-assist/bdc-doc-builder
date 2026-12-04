@@ -43,6 +43,47 @@ def test_invoke_llm_fails_fast_on_bad_requests():
         contextualize.get_llm, contextualize.time.sleep = originals
 
 
+def test_invoke_llm_stops_on_setup_errors_and_retries_only_transient_ones():
+    """A 401/403/404 (bad key, no access, wrong model or deployment) was retried RETRIES times per chunk:
+    hours on a real corpus, and the build then "succeeded" with raw text. Any 4xx but 408 and 429 stops
+    the build at once; those two, and 5xx, are retried. An empty reply is a failure, not a context."""
+    from r_doc_builder import config
+
+    calls = []
+
+    def answering(status=None, content=""):
+        class LLM:
+            def invoke(self, prompt):
+                calls.append(prompt)
+                if status:
+                    response = httpx.Response(status, request=httpx.Request("POST", "https://x/v1/chat/completions"))
+                    raise openai.APIStatusError(f"error {status}", response=response, body=None)
+                return type("Resp", (), {"content": content})()
+        return lambda: LLM()
+
+    originals = (contextualize.get_llm, contextualize.time.sleep)
+    contextualize.time.sleep = lambda seconds: None
+    try:
+        for status in (401, 403, 404, 422):
+            calls.clear()
+            contextualize.get_llm = answering(status)
+            try:
+                contextualize._invoke_llm("p")
+                raise AssertionError(f"a {status} must stop the build")
+            except openai.APIStatusError as e:
+                assert e.status_code == status and len(calls) == 1, (status, len(calls))
+        for status in (408, 429, 500, 503):
+            calls.clear()
+            contextualize.get_llm = answering(status)
+            assert contextualize._invoke_llm("p") is None and len(calls) == config.RETRIES, (status, len(calls))
+        calls.clear()
+        contextualize.get_llm = answering(content="  ")
+        assert contextualize._invoke_llm("p") is None and len(calls) == 1
+        assert contextualize.contextualize_chunk("the chunk", "doc") == "the chunk", "raw text, as for a failed call"
+    finally:
+        contextualize.get_llm, contextualize.time.sleep = originals
+
+
 def test_reasoning_effort_settings():
     """COMPLETION_REASONING_EFFORT -> what get_llm sends; each rule is what the live API returned:
     unset: gpt-4o-mini rejects any reasoning_effort, even "none"
@@ -125,6 +166,7 @@ def test_provider_selection_and_temperature_reach_every_client():
 
 if __name__ == "__main__":
     test_invoke_llm_fails_fast_on_bad_requests()
+    test_invoke_llm_stops_on_setup_errors_and_retries_only_transient_ones()
     test_reasoning_effort_settings()
     test_provider_selection_and_temperature_reach_every_client()
     print("ok")
