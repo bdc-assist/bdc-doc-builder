@@ -15,7 +15,7 @@ jobs:
         uv run python tests/test_contextualize.py && uv run python tests/test_markdown.py
   image:
     needs: test
-    uses: bdc-assist/ci/.github/workflows/build-image.yml@v1.1.0
+    uses: bdc-assist/ci/.github/workflows/build-image.yml@v1.5.1
     permissions:
       contents: read
       packages: write
